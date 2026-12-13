@@ -1239,8 +1239,19 @@ const CONCEPTS = {
   // Liquidity Sweep: price runs BELOW a prior swing low (long wick grabs stops) then closes back & reverses
   // more candles so the equal-lows liquidity pool builds before the wick sweeps it and reverses
   liquidity_sweep: { closes: [0.62, 0.55, 0.47, 0.52, 0.49, 0.55, 0.51, 0.46, 0.49, 0.50, 0.59, 0.66, 0.63, 0.70, 0.68, 0.74], levelIdx: 2, sweepIdx: 9 },
-  // Source-normalized from ChartTactix SRC-2026-0214 / -0237 / -0325: minor high -> wick sweep -> real lower target.
-  inducement:      { closes: [0.72, 0.80, 0.87, 0.66, 0.50, 0.44, 0.55, 0.62, 0.70, 0.67, 0.76, 0.65, 0.48, 0.40], inducementIdx: 2, sweepIdx: 10, targetIdx: 5, targetHitIdx: 13 },
+  // PG HOUSE METHOD (Brain inducement.md v0.6, Owner doc image1, 2026-12-13): POI low (2) -> BOS high 0.70 (6) ->
+  // IDM low 0.46 (9, 55% deep, short of the POI) -> reaction 0.64 (11, 45% of the 0.70->0.30 retracement) ->
+  // sweep of the IDM (12) -> POI tap (13) -> continuation past the high.
+  inducement:      { closes: [0.40, 0.33, 0.26, 0.36, 0.47, 0.58, 0.70, 0.61, 0.52, 0.46, 0.56, 0.64, 0.42, 0.30, 0.45, 0.60, 0.76], inducementIdx: 9, sweepIdx: 12, targetIdx: 2, targetHitIdx: 13, swings: [[2, "low"], [6, "high"], [9, "low"], [11, "high"]] },
+  // Same mechanic, other forms (c.variant). Owner doc image3: equal lows stall JUST in front of the POI, both bounces
+  // >= 30% of the 0.74->0.30 retracement, wick-equal lows swept straight into the POI.
+  inducement_eql:  { closes: [0.42, 0.34, 0.26, 0.38, 0.52, 0.64, 0.74, 0.62, 0.50, 0.44, 0.53, 0.60, 0.51, 0.44, 0.52, 0.59, 0.42, 0.30, 0.46, 0.62, 0.80], eqIdx: [9, 13], sweepIdx: 16, targetIdx: 2, targetHitIdx: 17, swings: [[2, "low"], [6, "high"], [9, "low"], [11, "high"], [13, "low"]] },
+  // Owner doc image4 (mirrored): the line forms in the move AWAY from the POI, touch 1 right beside the POI, so
+  // breaking the line runs through every touch's stops and delivers price into the POI. Touches wick onto the line.
+  // TYPE 2, structural (Owner doc image2): POI candle (4) -> BOS of high 3 (5) -> first pullback INSIDE the impulse = IDM (7)
+  // -> new high (9), only CONFIRMED once the IDM is swept (11) -> deeper discount POI tap (12) -> continuation.
+  inducement_structural: { closes: [0.30, 0.25, 0.29, 0.34, 0.38, 0.33, 0.28, 0.42, 0.54, 0.64, 0.54, 0.43, 0.58, 0.70, 0.79, 0.70, 0.58, 0.46, 0.36, 0.52, 0.68, 0.86], inducementIdx: 11, sweepIdx: 17, targetIdx: 6, targetHitIdx: 18, bosIdx: 4, breakIdx: 7, highIdx: 14, labelAt: 14, swings: [[4, "high"], [6, "low"], [9, "high"], [11, "low"], [14, "high"]] },
+  inducement_trendline: { closes: [0.36, 0.30, 0.22, 0.36, 0.46, 0.40, 0.33, 0.44, 0.54, 0.48, 0.41, 0.52, 0.62, 0.56, 0.49, 0.60, 0.74, 0.62, 0.52, 0.38, 0.29, 0.42, 0.58, 0.78], touchIdx: [6, 10, 14], line: [6, 0.30, 0.02], sweepIdx: 18, targetIdx: 2, targetHitIdx: 20, swings: [[2, "low"], [6, "low"], [10, "low"], [14, "low"], [16, "high"]] },
   // Fair Value Gap: 3-candle imbalance around a displacement candle (gap between c1 & c3)
   fvg:             { closes: [0.38, 0.41, 0.39, 0.43, 0.42, 0.45, 0.63, 0.67, 0.64, 0.69, 0.72],                   gapIdx: 6 },
   // Trade Plan: clean accumulation → breakout; entry/stop/target drawn by R:R ratio (E2)
@@ -1264,11 +1275,47 @@ function buildConcept(feature, up, seed) {
     if (up) cands[s].lo = Math.max(0.02, lvl - 0.10); else cands[s].hi = Math.min(0.98, lvl + 0.10);
     marks.levelP = lvl;
   }
-  if (feature === 'inducement') {
-    const level = closes[spec.inducementIdx], target = closes[spec.targetIdx];
-    cands[spec.sweepIdx].hi = Math.min(0.98, level + 0.10);
-    cands[spec.targetHitIdx].lo = Math.max(0.02, target - 0.04);
-    marks.inducementP = level; marks.targetP = target;
+  if (feature.startsWith('inducement')) {
+    // one mechanic, three forms: liquidity between price and the POI is swept on the way INTO the POI.
+    const d = up ? 1 : -1, M = v => up ? v : 1 - v;
+    const ext = k => up ? k.lo : k.hi, setExt = (k, v) => { if (up) k.lo = v; else k.hi = v; };
+    const body = k => up ? Math.min(k.o, k.c) : Math.max(k.o, k.c);
+    const keyIdx = spec.eqIdx || spec.touchIdx || [spec.inducementIdx];
+    let lineAt;
+    if (!spec.eqIdx && !spec.touchIdx) {                 // classic: the level is the inducement swing's WICK, not its close
+      const lvl = ext(cands[spec.inducementIdx]); lineAt = () => lvl;
+    } else if (spec.eqIdx) {                             // equal = the same wick price exactly (HR-EQUAL-LEVELS-001)
+      const [a, b] = spec.eqIdx, eq = up ? Math.min(ext(cands[a]), ext(cands[b])) : Math.max(ext(cands[a]), ext(cands[b]));
+      setExt(cands[a], eq); setExt(cands[b], eq); lineAt = () => eq; marks.eqP = eq;
+    } else {
+      const [i0, v0, sl] = spec.line; lineAt = i => M(v0 + sl * (i - i0));
+      spec.touchIdx.forEach(i => setExt(cands[i], lineAt(i)));
+    }
+    // nothing between the first touch and the sweep may poke through the level/line early
+    for (let i = keyIdx[0] + 1; i < spec.sweepIdx; i++) if (!keyIdx.includes(i)) {
+      const k = cands[i];
+      if (d * (ext(k) - lineAt(i)) < 0.006) setExt(k, up ? Math.min(body(k), lineAt(i) + 0.006) : Math.max(body(k), lineAt(i) - 0.006));
+    }
+    const s = cands[spec.sweepIdx], t = cands[spec.targetHitIdx], p = cands[spec.targetIdx];
+    setExt(s, up ? Math.min(s.lo, lineAt(spec.sweepIdx) - 0.03) : Math.max(s.hi, lineAt(spec.sweepIdx) + 0.03));
+    // POI = the origin candle as an order-block zone (wick extreme to body top); the tap reaches INTO it, not past it
+    const poiTop = up ? Math.max(p.o, p.c) : Math.min(p.o, p.c), poiBot = ext(p);
+    setExt(t, (poiTop + poiBot) / 2);
+    marks.lineAt = lineAt; marks.keyIdx = keyIdx; marks.poiTop = poiTop; marks.poiBot = poiBot;
+    if (spec.bosIdx != null) { const hiSide = k => up ? k.hi : k.lo; marks.bosP = hiSide(cands[spec.bosIdx]); marks.highP = hiSide(cands[spec.highIdx]); }
+  }
+  // PG Owner swing rule (2026-12-13, test-swing-rule.mjs): a declared swing candle holds the extreme of its own
+  // +-2 window, so no neighbour's random wick steals the peak and moves the swing to the wrong candle.
+  if (spec.swings) {
+    const own = new Set(spec.swings.map(s => s[0])), lowSide = new Set([...own, spec.sweepIdx, spec.targetHitIdx]);
+    for (const [i, s0] of spec.swings) {
+      const high = (s0 === 'high') === up, skip = s0 === 'low' ? lowSide : own; // sweep/tap candles own their low-side wick
+      for (let j = i - 2; j <= i + 2; j++) if (j >= 0 && j < n && !skip.has(j)) {
+        const k = cands[j];
+        if (high) k.hi = Math.max(Math.max(k.o, k.c), Math.min(k.hi, cands[i].hi - 0.004));
+        else k.lo = Math.min(Math.min(k.o, k.c), Math.max(k.lo, cands[i].lo + 0.004));
+      }
+    }
   }
   if (feature === 'fvg') {
     const i = spec.gapIdx;
@@ -1304,8 +1351,11 @@ function ChartConcept({ c, seg, fps, brand, idx }) {
   const frame = useCurrentFrame();
   const up = String(c.pattern || c.bias || seg.chart_bias || '').toLowerCase().includes('bull');
   const feature = featOf(c);
+  // inducement forms (Brain inducement.md v0.6): classic pullback, equal lows/highs, trendline. Same job, other look.
+  const v = String(c.variant || c.form || '').toLowerCase();
+  const form = feature !== 'inducement' ? feature : /equal|eql|eqh|double|triple/.test(v) ? 'inducement_eql' : /trend/.test(v) ? 'inducement_trendline' : /struct/.test(v) ? 'inducement_structural' : 'inducement';
   const seed = (seg.segment_id || 0) * 7 + (idx || 0);
-  const { cands, closes, marks } = React.useMemo(() => buildConcept(feature, up, seed), [feature, up, seed]);
+  const { cands, closes, marks } = React.useMemo(() => buildConcept(form, up, seed), [form, up, seed]);
   const W = 900, H = 470, padX = 44, padTop = 54, padBot = 44, n = cands.length;
   const x = scaleLinear().domain([0, n - 1]).range([padX, W - padX]);
   const y = scaleLinear().domain([0, 1]).range([H - padBot, padTop]);
@@ -1355,13 +1405,32 @@ function ChartConcept({ c, seg, fps, brand, idx }) {
       </g>);
     }
     if (feature === 'inducement') {
-      const xi = x(marks.inducementIdx), xs = x(marks.sweepIdx), xt = x(marks.targetHitIdx);
-      const yi = y(marks.inducementP), yt = y(marks.targetP);
+      // the liquidity (inducement swing / equal lows / trendline) in front of the POI, swept straight into the POI
+      const keyIdx = marks.keyIdx, d = up ? 1 : -1, eql = form === 'inducement_eql', tl = form === 'inducement_trendline';
+      const i0 = keyIdx[0], i1 = marks.sweepIdx, xa = x(i0), xb = x(i1), ya = y(marks.lineAt(i0)), yb = y(marks.lineAt(i1));
+      const xp = x(marks.targetIdx) - slot * 0.5, xt = x(marks.targetHitIdx) + slot * 0.5, yT = y(marks.poiTop), yB = y(marks.poiBot);
+      const label = eql ? (up ? 'Equal lows $$$' : 'Equal highs $$$') : tl ? 'Trendline $$$' : 'Inducement';
+      // label in open space: a flat level gets it just LEFT of its first point (the level sits right on top of the POI,
+      // no room between); a trendline gets it under (over, bearish) the line, starting just past its last touch.
+      const LFS = 16, tw = 16 + label.length * LFS * 0.58, th = LFS + 14, tEnd = tl ? keyIdx[keyIdx.length - 1] : 0;
+      // structural: the pullback sits mid-impulse (candles both sides), so its label goes under (over, bearish) the level
+      const lx = marks.labelAt != null ? x(marks.labelAt) : tl ? x(tEnd) + 16 + tw / 2 : xa - 14 - tw / 2;
+      const ly = marks.labelAt != null ? ya + (up ? 3 + th / 2 : -3 - th / 2) : tl ? y(marks.lineAt(tEnd)) + (up ? 14 + th / 2 : -14 - th / 2) : ya;
+      const bos = marks.bosIdx != null && (() => {
+        const yb0 = y(marks.bosP), yh = y(marks.highP);
+        return (<>
+          <line x1={x(marks.bosIdx)} y1={yb0} x2={x(marks.breakIdx) + slot * 0.4} y2={yb0} stroke={brand.slate} strokeWidth="2.5" strokeDasharray="8 6" opacity={draw} />
+          {tagT > 0 && <><SvgTag cx={(x(marks.bosIdx) + x(marks.breakIdx)) / 2} ty={up ? yb0 - 40 : yb0 + 10} text="BOS" fill={brand.slate} fs={15} maxW={W} />
+            <SvgTag cx={x(marks.highIdx)} ty={up ? yh - 42 : yh + 12} text={up ? 'Confirmed high' : 'Confirmed low'} fill={brand.primary} fs={15} maxW={W} /></>}
+        </>);
+      })();
       return (<g>
-        <line x1={xi} y1={yi} x2={xs} y2={yi} stroke={brand.periwinkle} strokeWidth="2.5" strokeDasharray="8 6" />
-        <line x1={xi} y1={yt} x2={xt} y2={yt} stroke={brand.accent} strokeWidth="2.5" strokeDasharray="8 6" />
-        <line x1={xs} y1={yi} x2={xs} y2={yi - 34 * tagT} stroke={brand.bear} strokeWidth="5" strokeLinecap="round" />
-        {tagT > 0 && <><SvgTag cx={xs} ty={yi - 76} text="Inducement Sweep" fill={brand.bear} fs={17} maxW={W} /><SvgTag cx={xt} ty={yt + 18} text="Real POI / Level" fill={brand.accent} fs={16} maxW={W} /></>}
+        <rect x={xp} y={Math.min(yT, yB)} width={Math.max(1, (xt - xp) * draw)} height={Math.max(6, Math.abs(yB - yT))} fill="rgba(192,83,31,0.14)" stroke={brand.accent} strokeWidth="2" />
+        <line x1={xa} y1={ya} x2={xa + (xb - xa) * draw} y2={ya + (yb - ya) * draw} stroke={brand.periwinkle} strokeWidth="2.5" strokeDasharray="8 6" />
+        {keyIdx.map(i => <circle key={i} cx={x(i)} cy={y(marks.lineAt(i))} r={6} fill={brand.periwinkle} opacity={draw} />)}
+        {bos}
+        <line x1={xb} y1={yb} x2={xb} y2={yb + d * 34 * tagT} stroke={brand.bear} strokeWidth="5" strokeLinecap="round" />
+        {tagT > 0 && <><SvgTag cx={lx} ty={ly - th / 2} text={label} fill={brand.bear} fs={LFS} maxW={W} /><SvgTag cx={x(marks.targetIdx)} ty={up ? yB + 12 : yB - 46} text="POI" fill={brand.accent} fs={16} maxW={W} /></>}
       </g>);
     }
     if (feature === 'trade_plan') {
